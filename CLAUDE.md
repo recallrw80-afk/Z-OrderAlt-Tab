@@ -110,6 +110,10 @@ tools/screenshot.py --delay 5 --output ~/Pictures/switcher.png
   TTY 切不了）。淡出后销毁可降到 0。
 - `_finish` 开头通过 `_onClosing` 回调让扩展立刻清空 `_popup` 引用，而不是等 120ms 后
   的 `destroy`：这样淡出期间再次按 Alt+Tab 会打开新弹窗，不会误移动正在关闭的弹窗。
+- 淡出动画启动后要**立即 `hide()`**：否则快速连按 Alt+Tab 时，多个弹窗会在 120ms 淡出期
+  内同时留在 stage 上，屏幕上出现层层叠叠的缩略图残影。`hide()` 不会取消动画的
+  `onComplete`，销毁仍会发生。只做 detach / idle destroy / hide+idle 都会重新引入警告
+  （实测 300/600），只有「fade + hide + onComplete 里 destroy」同时做到 0 警告和无残影。
 
 ### 输入处理
 

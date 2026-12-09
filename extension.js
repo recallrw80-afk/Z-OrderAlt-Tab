@@ -841,6 +841,9 @@ class SwitcherPopup extends St.BoxLayout {
             mode: Clutter.AnimationMode.EASE_OUT_QUAD,
             onComplete: () => this.destroy(),
         });
+        // Hide immediately so rapid Alt+Tab never shows several popups
+        // stacked on screen while the fade-out is still running.
+        this.hide();
 
         if (window)
             activateWindow(window, global.get_current_time());
