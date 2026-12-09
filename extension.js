@@ -325,6 +325,7 @@ class SwitcherPopup extends St.BoxLayout {
         this._stageHandlers = [];
         this._showTimeoutId = 0;
         this._screenshotClosedId = 0;
+        this._onClosing = null;
         this._closing = false;
         this._minEventTime = 0;
         this._modifierMask = 0;
@@ -820,9 +821,26 @@ class SwitcherPopup extends St.BoxLayout {
         const window = entry ? entry.window : null;
 
         this._closing = true;
+        // Let the extension drop its reference now, so a quick Alt+Tab during
+        // the fade-out opens a fresh switcher instead of moving the selection
+        // of one that is already closing.
+        if (this._onClosing)
+            this._onClosing(this);
         this._popGrab();
         this._disconnectStage();
-        this.destroy();
+
+        // Destroying a Clutter actor while a layout pass or transition is
+        // still pending on it produces "not in the stage" warnings and
+        // spurious allocations, which can wedge the compositor layout loop
+        // on a busy shell. Fade out first and destroy from the animation's
+        // completion callback, like GNOME's own switcher does.
+        this.remove_all_transitions();
+        this.ease({
+            opacity: 0,
+            duration: POPUP_FADE_TIME,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onComplete: () => this.destroy(),
+        });
 
         if (window)
             activateWindow(window, global.get_current_time());
@@ -850,6 +868,10 @@ class SwitcherPopup extends St.BoxLayout {
             this._showTimeoutId = 0;
         }
 
+        // A destroy can also arrive from the fade-out completion callback.
+        // Remove any remaining transitions so nothing keeps touching this
+        // actor after it leaves the stage.
+        this.remove_all_transitions();
         this._disconnectScreenshotUI();
         this._disconnectStage();
         this._popGrab();
@@ -877,8 +899,12 @@ export default class ZOrderAltTabExtension extends Extension {
             this._restoreHandler(name, direction);
 
         if (this._popup) {
-            this._popup.destroy();
+            // _finish() handles the fade-out and defers destroy to the
+            // animation callback; go through it so we never destroy an actor
+            // with a pending layout/transition (see _finish for details).
+            const popup = this._popup;
             this._popup = null;
+            popup._finish(null);
         }
 
         this._defaultHandler = null;
@@ -978,6 +1004,10 @@ export default class ZOrderAltTabExtension extends Extension {
         }
 
         const popup = new SwitcherPopup(this);
+        popup._onClosing = closingPopup => {
+            if (this._popup === closingPopup)
+                this._popup = null;
+        };
         popup.connect('destroy', () => {
             if (this._popup === popup)
                 this._popup = null;

@@ -100,8 +100,16 @@ tools/screenshot.py --delay 5 --output ~/Pictures/switcher.png
 - 初始选中项 = 焦点窗口在列表中的下标 + direction。没有焦点时向下从堆顶开始，
   向上从堆底开始（关闭 `wrap-around` 时两者都 `clamp` 到堆顶）。`wrap-around`
   关闭时 `_wrapIndex` 用 `clamp` 停在列表两端。
-- `_finish(index)` 是唯一出口：先 `popModal`、断开 stage 信号、`destroy()`，然后才激活
-  窗口。`index === null` 表示取消（Esc，或抓取建立前修饰键就已松开）。
+- `_finish(index)` 是唯一出口：先 `popModal`、断开 stage 信号，然后**淡出 120ms，在
+  动画的 `onComplete` 回调里才 `destroy()`**，最后激活窗口。`index === null` 表示取消
+  （Esc，或抓取建立前修饰键就已松开）。
+- **不要改回立即 `destroy()`**：在 Clutter 仍对该 actor 持有 pending layout/transition 时
+  销毁，会产生 `st_widget_get_theme_node called on the widget ... which is not in the stage`
+  和 `Spurious clutter_actor_allocate ... which isn't a descendent of the stage!`；无头 Shell
+  压测 150 次快速切换能稳定复现 150/300 条，可能把 mutter 的布局循环卡死（屏幕定格、
+  TTY 切不了）。淡出后销毁可降到 0。
+- `_finish` 开头通过 `_onClosing` 回调让扩展立刻清空 `_popup` 引用，而不是等 120ms 后
+  的 `destroy`：这样淡出期间再次按 Alt+Tab 会打开新弹窗，不会误移动正在关闭的弹窗。
 
 ### 输入处理
 
