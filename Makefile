@@ -9,6 +9,7 @@ SCHEMA_XML := schemas/$(SCHEMA_ID).gschema.xml
 EXTENSION_DIR := $(HOME)/.local/share/gnome-shell/extensions/$(UUID)
 ZIP := build/$(UUID).shell-extension.zip
 SOURCES := extension.js prefs.js metadata.json
+MODULES := lib
 ASSETS := stylesheet.css LICENSE
 
 .PHONY: all schemas check install uninstall pack release clean
@@ -22,16 +23,18 @@ schemas/gschemas.compiled: $(SCHEMA_XML)
 
 check: schemas
 	python3 tools/check-metadata.py metadata.json
-	cp extension.js /tmp/z-order-alt-tab-extension.mjs
-	node --check /tmp/z-order-alt-tab-extension.mjs
-	cp prefs.js /tmp/z-order-alt-tab-prefs.mjs
-	node --check /tmp/z-order-alt-tab-prefs.mjs
+	@for f in extension.js prefs.js `find lib -name '*.js'`; do \
+		cp "$$f" /tmp/z-order-check.mjs; \
+		node --check /tmp/z-order-check.mjs || exit 1; \
+	done
 	python3 -m py_compile tools/screenshot.py
 	@echo "syntax check passed"
 
 install: schemas
 	mkdir -p "$(EXTENSION_DIR)/schemas"
 	cp -f $(SOURCES) $(ASSETS) "$(EXTENSION_DIR)/"
+	rm -rf "$(EXTENSION_DIR)/lib"
+	cp -r $(MODULES) "$(EXTENSION_DIR)/"
 	cp -f $(SCHEMA_XML) schemas/gschemas.compiled "$(EXTENSION_DIR)/schemas/"
 	@echo "installed to $(EXTENSION_DIR)"
 	@echo "then run: gnome-extensions enable $(UUID)"
@@ -45,7 +48,7 @@ uninstall:
 pack: schemas
 	mkdir -p build
 	rm -f "$(ZIP)"
-	zip -qr "$(ZIP)" $(SOURCES) $(ASSETS) schemas
+	zip -qr "$(ZIP)" $(SOURCES) $(ASSETS) $(MODULES) schemas
 	@unzip -Z1 "$(ZIP)" | grep -qx 'metadata.json' || { echo "ERROR: metadata.json is not at the archive root" >&2; exit 1; }
 	@unzip -Z1 "$(ZIP)" | grep -qx 'schemas/gschemas.compiled' || { echo "ERROR: schemas/gschemas.compiled is missing" >&2; exit 1; }
 	@unzip -l "$(ZIP)"

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目
 
-**Z-Order Alt-Tab**——GNOME Shell 扩展（GNOME 48–51，ESM 模块）。用层叠顺序
+**Z-Order Alt-Tab**——GNOME Shell 扩展（只针对 GNOME Shell 48，ESM 模块）。用层叠顺序
 （z-order）切换窗口，替代 GNOME 默认的 MRU / 按应用分组切换。
 
 核心语义（产品定义，不要随意改动）：
@@ -20,7 +20,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 | 文件 | 作用 |
 | --- | --- |
-| `extension.js` | 全部运行时逻辑：接管快捷键、收集窗口、缩略图弹窗与按键处理 |
+| `extension.js` | 入口：只接管/恢复快捷键，约 65 行 |
+| `lib/constants.js` | 快捷键表、尺寸与时间常量 |
+| `lib/utils.js` | 窗口查询、z 序收集、修饰键判定 |
+| `lib/switcher.js` | 弹窗：布局、按键、抓取、销毁时序 |
+| `lib/switcherItem.js` | 单个窗口卡片：缩略图 + 图标 + 标题 |
 | `prefs.js` | Adw 首选项窗口 |
 | `schemas/*.gschema.xml` | 六个设置项：`current-workspace-only`、`wrap-around`、`icon-size`、`preview-size`、`title-font-size`、`caption-spacing` |
 | `stylesheet.css` | 弹窗样式（`.z-order-switcher*`） |
@@ -78,7 +82,7 @@ tools/screenshot.py --delay 5 --output ~/Pictures/switcher.png
 
 ## 架构
 
-两个入口：`extension.js` 是全部运行时逻辑；`prefs.js` 是独立的 Adw 设置窗口，
+两个入口：`extension.js`（快捷键接管，逻辑在 `lib/`）；`prefs.js` 是独立的 Adw 设置窗口，
 把六个 GSettings key 直接 `bind` 到控件上，没有共享代码。UUID 只在
 `metadata.json` 里定义，Makefile 用 `sed` 读取它来拼安装目录和 zip 名。
 
@@ -88,9 +92,9 @@ tools/screenshot.py --delay 5 --output ~/Pictures/switcher.png
 同时是模态抓取对象）→ 每个窗口一个 `SwitcherItem`（缩略图 + 应用图标 + 标题）。
 
 - 快捷键触发 `_onKeybinding`：创建一个 `SwitcherPopup` 并调用
-  `showSwitcher(direction, mask)`；弹窗已存在时只调用 `select(delta)`（只有在拿不到
-  模态抓取时才会走到这条路径）。
-- `_collectEntries()` 取 `global.display.get_tab_list(Meta.TabList.NORMAL_ALL, workspace)`，
+  `show(direction, mask)`；弹窗已存在时只调用 `select(delta)`（只有在拿不到模态抓取时
+  才会走到这条路径）。
+- `getStackedWindows()`（`lib/utils.js`）取 `global.display.get_tab_list(Meta.TabList.NORMAL_ALL, workspace)`，
   再用 `sort_windows_by_stacking()` 排序并 `reverse()`——mutter 返回自底向上，而切换器
   要堆顶在前。桌面窗口会被过滤；没有 compositor actor 的窗口保留，缩略图退化为
   应用图标；少于 2 个窗口不弹。
@@ -100,20 +104,28 @@ tools/screenshot.py --delay 5 --output ~/Pictures/switcher.png
 - 初始选中项 = 焦点窗口在列表中的下标 + direction。没有焦点时向下从堆顶开始，
   向上从堆底开始（关闭 `wrap-around` 时两者都 `clamp` 到堆顶）。`wrap-around`
   关闭时 `_wrapIndex` 用 `clamp` 停在列表两端。
-- `_finish(index)` 是唯一出口：先 `popModal`、断开 stage 信号，然后**淡出 120ms，在
-  动画的 `onComplete` 回调里才 `destroy()`**，最后激活窗口。`index === null` 表示取消
-  （Esc，或抓取建立前修饰键就已松开）。
-- **不要改回立即 `destroy()`**：在 Clutter 仍对该 actor 持有 pending layout/transition 时
-  销毁，会产生 `st_widget_get_theme_node called on the widget ... which is not in the stage`
-  和 `Spurious clutter_actor_allocate ... which isn't a descendent of the stage!`；无头 Shell
-  压测 150 次快速切换能稳定复现 150/300 条，可能把 mutter 的布局循环卡死（屏幕定格、
-  TTY 切不了）。淡出后销毁可降到 0。
-- `_finish` 开头通过 `_onClosing` 回调让扩展立刻清空 `_popup` 引用，而不是等 120ms 后
-  的 `destroy`：这样淡出期间再次按 Alt+Tab 会打开新弹窗，不会误移动正在关闭的弹窗。
-- 淡出动画启动后要**立即 `hide()`**：否则快速连按 Alt+Tab 时，多个弹窗会在 120ms 淡出期
-  内同时留在 stage 上，屏幕上出现层层叠叠的缩略图残影。`hide()` 不会取消动画的
-  `onComplete`，销毁仍会发生。只做 detach / idle destroy / hide+idle 都会重新引入警告
-  （实测 300/600），只有「fade + hide + onComplete 里 destroy」同时做到 0 警告和无残影。
+- `_finish(index)` 是唯一出口：先 `_release()`（移除定时器、断开截图信号、断开 stage
+  信号、释放模态抓取），再 `emit('switcher-closed')` 让扩展清空 `_popup`，然后淡出
+  120ms、把弹窗移到屏幕外，最后在动画的 `onComplete` 里 `destroy()`，并激活选中窗口。
+  `index === null` 表示取消（Esc，或抓取建立前修饰键就已松开）。
+- **销毁时序是硬约束，别改**。在 Clutter 仍对该 actor 持有 pending layout/transition
+  时销毁、或者先 `hide()` / `remove_child()` 再销毁，都会产生
+  `st_widget_get_theme_node called on the widget ... which is not in the stage` 和
+  `Spurious clutter_actor_allocate ... which isn't a descendent of the stage!`，可能把
+  mutter 的布局循环卡死（屏幕定格、TTY 切不了）。无头 Shell 压测下几种写法的实测结果：
+
+  | 写法 | 警告 |
+  | --- | --- |
+  | 立即 `destroy()` | 每次 1+2 条 |
+  | `hide()` + 动画回调里 destroy | 每次 1+2 条 |
+  | `hide()` + idle 里 destroy | 每次 2+4 条 |
+  | 只淡出、动画回调里 destroy | **0** |
+
+  因此淡出期间**不要 hide**，而是 `set_position()` 移到屏幕外：actor 仍留在 stage 上
+  直到销毁，视觉上又立刻消失，快速连按 Alt+Tab 不会看到多个弹窗叠在一起。
+- `_onDestroy()` 只清空数组引用；所有资源都在 `_release()` 里、actor 还在 stage 时释放。
+- 弹窗通过 `switcher-closed` 信号通知扩展，扩展用闭包比对 `_popup === popup` 后置空，
+  这样淡出期间再按 Alt+Tab 会开新弹窗，不会误操作正在关闭的那个。
 
 ### 输入处理
 
@@ -159,21 +171,13 @@ tools/screenshot.py --delay 5 --output ~/Pictures/switcher.png
 ### 快捷键接管与恢复
 
 Alt+Tab 在不同发行版上分别绑定到 `switch-applications` 或 `switch-windows`，
-`KEYBINDINGS` 里的四组都要接管。`_installHandler()` 优先
-`Main.wm.setCustomKeybindingHandler()`，不可用时退回
-`Meta.keybindings_set_custom_handler()` + `Main.wm.allowKeybinding()`。
+`KEYBINDINGS` 里的四组都要接管，全部走 `Main.wm.setCustomKeybindingHandler()`。
 
-`enable()` 时先把 `Main.wm._startSwitcher` 捕获为 `_defaultHandler`；`disable()`
-时按优先级恢复：
-
-1. `_defaultHandler`（`_startSwitcher`，GNOME 原生切换器，48 上有效）；
-2. `Main.wm._startAppSwitcher`（48.7 没有这个方法，实际会直接落到第 3 条）；
-3. 兜底的 MRU 直接切换（`_switchMru`），保证不会留下失效的 Alt+Tab。
-
-三条路径都复用 `_installHandler()` 重新注册。48.7 的
-`Main.wm.setCustomKeybindingHandler()` 实际只接收 `(name, modes, handler)`，第四个
-flags 参数会被忽略。注意
-`Meta.keybindings_set_custom_handler(name, null)` **不会**恢复默认处理器（48 上实测）。
+`enable()` 时把 `Main.wm._startSwitcher` 捕获为 `_stockHandler`；`disable()` 时
+用同一个 `Main.wm.setCustomKeybindingHandler()` 把四组绑定都交还给它，原生 Alt+Tab 恢复正常。
+48.7 的 `setCustomKeybindingHandler()` 只接收 `(name, modes, handler)`，第四个 flags
+参数会被忽略。`Meta.keybindings_set_custom_handler(name, null)` **不会**恢复默认处理器
+（48 上实测），所以不要用它做恢复。
 
 ### 构建、兼容与发布
 
@@ -184,9 +188,10 @@ flags 参数会被忽略。注意
 曾把名称和描述改写成乱码）。`build/` 里的 zip 和 `docs/screenshot.png` 都是生成物，
 可能落后于代码；上传前跑 `make release` 并用 `tools/screenshot.py` 重新截图。
 
-`extension.js` / `prefs.js` 是 ESM（`gi://` + `resource:///`），目标 GNOME Shell 48–51。
-新 API 用特性检测；窗口几何先 `get_frame_rect()` 再退回 `get_frame_bounds()`；UI 容器
-先 `Main.uiGroup` 再退回 `Main.layoutManager.uiGroup`。不要使用 `imports.*`，EGO 审核会拒绝。
+`extension.js` / `prefs.js` 是 ESM（`gi://` + `resource:///`），**只针对 GNOME Shell 48**。
+不要加 `typeof x === 'function'` 之类的版本探测、不要用 `try/catch` 包裹不会抛异常的调用、
+不要用布尔标志守卫生命周期——EGO 审核会把这类代码判定为 AI 生成（见 Best Practices 的
+"Avoid Unnecessary Checks / try-catch Wrappers / Lifecycle" 三节）。不要使用 `imports.*`。
 
 发布到 extensions.gnome.org 的完整流程（uuid、tag、上传、审核、更新）见 `PUBLISHING.md`；
 产物由 `make release` 生成。
